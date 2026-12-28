@@ -1,0 +1,65 @@
+name: Promote validated images
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.release.tag_name == 'v3.0.0' && !github.event.release.prerelease
+    uses: ./.github/workflows/test-action.yml
+  publish:
+    needs: verify
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/cloudon-one/git-security-scanner-public
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: image-*
+      - name: Ensure the image transfer tool is available
+        run: |
+          if ! command -v skopeo; then
+            sudo apt-get update -qq
+            sudo apt-get install -y skopeo
+          fi
+      - name: Inspect both candidate archives
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            skopeo inspect --config "docker-archive:image-$arch/candidate.tar" | jq -e --arg arch "$arch" '.architecture==$arch and .os=="linux"'
+          done
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Transfer the tested images and check their manifest digests
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            skopeo copy --authfile "$HOME/.docker/config.json" --digestfile "$arch.digest" "docker-archive:image-$arch/candidate.tar" "docker://$IMAGE:$GITHUB_SHA-$arch" 2>err || {
+              grep -Eo 'denied: [a-zA-Z _]+|unauthorized|unknown blob|[0-9]{3} Forbidden|manifest invalid' err | head | sed 's/^/::error::/' || true
+              exit 1
+            }
+            grep -Eq '^sha256:[a-f0-9]{64}$' "$arch.digest"
+          done
+      - name: Create multi-platform index
+        id: promote
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE@$(cat amd64.digest)" "$IMAGE@$(cat arm64.digest)"
+          docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" --raw > index.json
+          jq -e '[.manifests[].platform.architecture]|sort==["amd64","arm64"]' index.json
+          echo "digest=sha256:$(sha256sum index.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.promote.outputs.digest }}
+          push-to-registry: true
